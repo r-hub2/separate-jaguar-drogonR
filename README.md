@@ -251,6 +251,23 @@ R entirely. The handler signature is `drogonr_ws_handler_t` in
 `inst/include/drogonR.h`; its `send` callback is thread-safe and may be
 called from a detached backend thread.
 
+`dr_ws_cpp()` also accepts three optional guards for backends that
+batch many connections into one decode loop (the way `llama-server`
+uses `-np N` and its slot timeouts):
+
+```r
+app <- dr_app() |>
+  dr_ws_cpp("/ws/llm", "myllm", "handler",
+            max_conns    = 32,   # refuse the 33rd with WS close 1013
+            idle_timeout = 60,   # close after 60s with no outgoing frame
+            max_lifetime = 600)  # hard ceiling regardless of activity
+```
+
+They are the transport's safety net — a stalled decode thread can't
+leak connections, and a scheduler can't oversubscribe the KV-cache —
+so a scheduler layered on this ABI doesn't have to re-implement them
+itself. All three default to `0` (off).
+
 ## License
 
 drogonR itself is released under the MIT license.

@@ -11,6 +11,15 @@
   invisible(NULL)
 }
 
+#' @keywords internal
+.onUnload <- function(libpath) {
+  # Stop the WebSocket client subsystem (if it was ever started) so its
+  # background loop thread is joined rather than leaked when the package
+  # namespace is unloaded (detach / unloadNamespace / reinstall).
+  tryCatch(.Call(drogonR_ws_shutdown), error = function(e) NULL)
+  library.dynam.unload("drogonR", libpath)
+}
+
 # Process-wide state for the parent of a multi-process serve. Workers are
 # launched as fresh R processes via processx::process$new(Rscript, ...);
 # we hold on to the process objects (so we can SIGTERM/SIGKILL them and
@@ -559,7 +568,8 @@ dr_serve <- function(app, port = 8080L, threads = 1L,
     }
     for (wr in app$ws_routes) {
       if (!is.null(wr$cpp_ptr)) {
-        .Call(drogonR_register_ws_cpp, wr$path, wr$cpp_ptr)
+        .Call(drogonR_register_ws_cpp, wr$path, wr$cpp_ptr,
+              wr$max_conns, wr$idle_timeout, wr$max_lifetime)
       } else {
         .Call(drogonR_register_ws, wr$path, wr$on_connect,
               wr$on_message, wr$on_close)

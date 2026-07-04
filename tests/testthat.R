@@ -21,7 +21,9 @@ heavy <- c(
   "ws-happy",
   "ws-routes",
   "ws-room",
-  "ws-cpp"
+  "ws-cpp",
+  "ws-batching",
+  "ws-client"
 )
 
 on_cran <- !identical(Sys.getenv("NOT_CRAN"), "true")

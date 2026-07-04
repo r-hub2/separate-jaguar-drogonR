@@ -67,18 +67,53 @@ dr_ws <- function(app, path, on_message,
 #' A C++ route ignores the R hooks of [dr_ws()]; the two cannot be mixed
 #' on the same path.
 #'
+#' # Continuous-batching guards
+#'
+#' The optional `max_conns`, `idle_timeout`, and `max_lifetime` bound a
+#' native route the way `-np N` and the slot timeouts bound
+#' `llama-server`. They exist so an LLM scheduler layered on this ABI
+#' doesn't have to re-implement them, less reliably, itself:
+#'
+#' * `max_conns` — refuse a new connection once this many are already
+#'   live on the route. The rejected client gets a WebSocket close with
+#'   code 1013 ("Try Again Later"), not a bare TCP reset, so it can
+#'   back off and retry. `0` (default) means unlimited.
+#' * `idle_timeout` — close a connection after this many seconds with no
+#'   outgoing frame (i.e. the backend has stopped streaming tokens to
+#'   it — typically a stalled or crashed decode thread). `0` disables.
+#' * `max_lifetime` — hard ceiling, in seconds, on a connection's total
+#'   duration regardless of activity. `0` disables.
+#'
+#' All three apply only to C++ routes; they are the transport's safety
+#' net, not a substitute for the backend's own queue bound.
+#'
 #' @param app A `drogon_app` (see [dr_app()]).
 #' @param path Exact request path to serve.
 #' @param package Name of the package exporting the callable.
 #' @param callable Name of the `R_RegisterCCallable()` symbol.
+#' @param max_conns Maximum concurrent connections on this route; `0`
+#'   (default) for unlimited.
+#' @param idle_timeout Seconds without an outgoing frame before the
+#'   connection is closed; `0` (default) disables idle reaping.
+#' @param max_lifetime Absolute seconds a connection may live; `0`
+#'   (default) disables the lifetime ceiling.
 #' @return The `app`, invisibly modified, for piping.
 #' @seealso [dr_ws()]
 #' @export
-dr_ws_cpp <- function(app, path, package, callable) {
+dr_ws_cpp <- function(app, path, package, callable,
+                      max_conns = 0, idle_timeout = 0, max_lifetime = 0) {
   .dr_check_app(app)
   if (!is.character(path) || length(path) != 1L) {
     stop("`path` must be a single string", call. = FALSE)
   }
+  chk_num <- function(x, nm) {
+    if (!is.numeric(x) || length(x) != 1L || is.na(x) || x < 0) {
+      stop("`", nm, "` must be a single non-negative number", call. = FALSE)
+    }
+  }
+  chk_num(max_conns, "max_conns")
+  chk_num(idle_timeout, "idle_timeout")
+  chk_num(max_lifetime, "max_lifetime")
   if (!requireNamespace(package, quietly = TRUE)) {
     stop("dr_ws_cpp: package '", package, "' is not installed; ",
          "install it before registering native handlers", call. = FALSE)
@@ -94,7 +129,10 @@ dr_ws_cpp <- function(app, path, package, callable) {
   if (!is.null(app$ws_routes[[path]])) {
     warning("overwriting existing WebSocket route for ", path, call. = FALSE)
   }
-  app$ws_routes[[path]] <- list(path = path, cpp_ptr = ptr)
+  app$ws_routes[[path]] <- list(path = path, cpp_ptr = ptr,
+                                max_conns    = as.numeric(max_conns),
+                                idle_timeout = as.numeric(idle_timeout),
+                                max_lifetime = as.numeric(max_lifetime))
   invisible(app)
 }
 

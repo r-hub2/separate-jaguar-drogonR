@@ -30,7 +30,8 @@ Description: Provides an 'R' interface to the 'Drogon' high-performance
 Depends: R (>= 4.1.0)
 Imports: jsonlite, processx, later (>= 1.4.4)
 LinkingTo: later
-Suggests: testthat (>= 3.0.0), httr2, curl, plumber, knitr, rmarkdown
+Suggests: testthat (>= 3.0.0), httr2, curl, websocket, plumber, knitr,
+        rmarkdown
 VignetteBuilder: knitr
 License: MIT + file LICENSE
 Encoding: UTF-8
@@ -40,7 +41,7 @@ RoxygenNote: 7.3.3
 Config/testthat/edition: 3
 URL: https://github.com/Zabis13/drogonR
 BugReports: https://github.com/Zabis13/drogonR/issues
-Packaged: 2026-07-03 04:52:51 UTC; yuri
+Packaged: 2026-07-04 15:28:12 UTC; yuri
 Author: Yuri Baramykov [aut, cre] (<https://orcid.org/0009-0000-7627-4217>),
   An Tao [ctb, cph] (Author of the bundled Drogon and Trantor C++
     libraries),

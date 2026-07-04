@@ -46,6 +46,7 @@
 #include "../inst/include/drogonR.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -81,7 +82,33 @@ struct WsSession {
     // taken at connect so per-event dispatch needn't touch the route
     // table. Cast to drogonr_ws_handler_t at the call site.
     void *cpp_fn = nullptr;
+
+    // --- continuous-batching guards (cpp_fn routes only) -------------
+    // Snapshot of the route's reap thresholds, taken at connect so the
+    // reaper needn't relock the route table per session. 0 == off.
+    int64_t idle_ms     = 0;
+    int64_t lifetime_ms = 0;
+    // connect_ms: monotonic ms at connect (lifetime ceiling reference).
+    // last_send_ms: monotonic ms of the most recent successful send()
+    // (idle reference); seeded to connect_ms so a session that never
+    // sends still ages out via idle_ms. Written on any thread that
+    // sends, read by the reaper — hence atomic.
+    int64_t              connect_ms = 0;
+    std::atomic<int64_t> last_send_ms{0};
+    // Shared live-count of the owning route; decremented once when this
+    // session is erased. Held here (not looked up) so teardown after the
+    // route table is gone still balances the count.
+    std::shared_ptr<std::atomic<int>> live_counter;
+    std::atomic<bool>                 counted{false};
 };
+
+// Monotonic clock in milliseconds. Used for reap timing only.
+static int64_t nowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(
+               steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // A queued event to hand to the R hooks on the main thread.
 enum class WsEventType { Connect, Message, Close };
@@ -126,9 +153,20 @@ static void dropFromAllRooms(std::uint64_t id) {
 }
 
 static void eraseWsSession(std::uint64_t id) {
+    std::shared_ptr<WsSession> sess;
     {
         std::lock_guard<std::mutex> lock(g_wsMutex);
-        g_wsSessions.erase(id);
+        auto it = g_wsSessions.find(id);
+        if (it != g_wsSessions.end()) {
+            sess = it->second;
+            g_wsSessions.erase(it);
+        }
+    }
+    // Give back the route's concurrency slot exactly once, even if erase
+    // races with the reaper (both may reach here for the same session).
+    if (sess && sess->live_counter &&
+        sess->counted.exchange(false, std::memory_order_acq_rel)) {
+        sess->live_counter->fetch_sub(1, std::memory_order_acq_rel);
     }
     dropFromAllRooms(id);
 }
@@ -182,6 +220,9 @@ static int wsCppSend(drogonr_ws_session_t *h, const char *data, size_t len,
     sess->loop->queueInLoop([conn, buf = std::move(buf), type]() {
         if (conn && conn->connected()) conn->send(buf, type);
     });
+    // Refresh the idle-reap clock: a backend that keeps streaming tokens
+    // is alive even if it never receives an inbound frame.
+    sess->last_send_ms.store(nowMs(), std::memory_order_relaxed);
     return 0;
 }
 
@@ -236,6 +277,27 @@ static void *cppFnForRoute(int route_id) {
     return g_wsRoutes[route_id].cpp_fn;
 }
 
+// The route's continuous-batching guards, snapshotted at connect. All
+// zero / null for an unknown or unguarded route.
+struct WsGuards {
+    int      max_conns   = 0;
+    int64_t  idle_ms     = 0;
+    int64_t  lifetime_ms = 0;
+    std::shared_ptr<std::atomic<int>> live;
+};
+static WsGuards guardsForRoute(int route_id) {
+    std::lock_guard<std::mutex> lock(g_wsRoutesMutex);
+    WsGuards g;
+    if (route_id < 0 || route_id >= static_cast<int>(g_wsRoutes.size()))
+        return g;
+    const WsRoute &r = g_wsRoutes[route_id];
+    g.max_conns   = r.max_conns;
+    g.idle_ms     = r.idle_ms;
+    g.lifetime_ms = r.lifetime_ms;
+    g.live        = r.live;
+    return g;
+}
+
 // Push an event and wake the main-thread dispatcher. Called on the IO
 // thread — hence the wake-pipe (not later, which is main-thread-only).
 static void enqueueWsEvent(WsEvent &&ev) {
@@ -264,6 +326,32 @@ class RWebSocketController
     {
         // IO thread. No SEXP here.
         int route_id = routeIdForPath(req->path());
+        void *cpp_fn = cppFnForRoute(route_id);   // NULL for R-hook routes
+
+        // Continuous-batching guards apply only to cpp routes. Read the
+        // route's live-count / thresholds before we commit a session so
+        // an over-capacity connect can be refused without side effects.
+        WsGuards guards;
+        if (cpp_fn) guards = guardsForRoute(route_id);
+
+        // Reject over the concurrency cap. Increment-then-check against
+        // the shared counter so two simultaneous connects can't both
+        // sneak past a limit of N-1; roll back and refuse on overflow.
+        // The handshake has already completed by the time we get here
+        // (HttpServer sends 101 before calling handleNewConnection), so
+        // this is a full WebSocket — shutdown() with a close code works.
+        // 1013 "Try Again Later" is not in the vendored CloseCode enum
+        // (it stops at 1011); cast the raw RFC6455 number in.
+        if (cpp_fn && guards.max_conns > 0 && guards.live) {
+            int after = guards.live->fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (after > guards.max_conns) {
+                guards.live->fetch_sub(1, std::memory_order_acq_rel);
+                conn->shutdown(static_cast<drogon::CloseCode>(1013),
+                               "server at capacity");
+                return;
+            }
+        }
+
         std::uint64_t id = g_nextWsId.fetch_add(1, std::memory_order_relaxed);
 
         auto sess      = std::make_shared<WsSession>();
@@ -271,7 +359,22 @@ class RWebSocketController
         sess->route_id = route_id;
         sess->conn     = conn;
         sess->loop     = trantor::EventLoop::getEventLoopOfCurrentThread();
-        sess->cpp_fn   = cppFnForRoute(route_id);   // NULL for R-hook routes
+        sess->cpp_fn   = cpp_fn;
+
+        if (cpp_fn) {
+            int64_t t = nowMs();
+            sess->idle_ms     = guards.idle_ms;
+            sess->lifetime_ms = guards.lifetime_ms;
+            sess->connect_ms  = t;
+            sess->last_send_ms.store(t, std::memory_order_relaxed);
+            // Record the live-count reference for balanced decrement on
+            // erase. Only mark counted when we actually incremented above
+            // (max_conns > 0); otherwise there's nothing to give back.
+            if (guards.max_conns > 0 && guards.live) {
+                sess->live_counter = guards.live;
+                sess->counted.store(true, std::memory_order_relaxed);
+            }
+        }
 
         // Stash only the conn_id on the Drogon side (never a SEXP), so
         // handleNewMessage/Closed can find the session cheaply.
@@ -487,6 +590,74 @@ int roomBroadcast(const std::string &room, const std::string &data,
     return n;
 }
 
+// --- reaper: close idle / over-lifetime cpp-WS sessions --------------
+//
+// One periodic timer on the server loop (NOT a timer per session)
+// scans g_wsSessions and shuts down cpp sessions that have gone quiet
+// (no send() for idle_ms) or outlived lifetime_ms. Shutting the
+// connection makes Drogon fire handleConnectionClosed → the backend
+// gets its CLOSE event and eraseWsSession runs, exactly as for a
+// client-initiated close. We never touch a SEXP here.
+static std::atomic<bool> g_wsReaperStop{false};
+static trantor::TimerId  g_wsReaperTimer = 0;
+static bool              g_wsReaperArmed = false;
+
+static void reapExpiredSessions() {
+    if (g_wsReaperStop.load(std::memory_order_acquire)) return;
+    int64_t now = nowMs();
+
+    // Snapshot expired sessions under the lock, then act outside it:
+    // conn->shutdown() is queued on the session's own loop, and taking
+    // g_wsMutex across that is unnecessary (and would widen the lock).
+    std::vector<std::shared_ptr<WsSession>> expired;
+    {
+        std::lock_guard<std::mutex> lock(g_wsMutex);
+        for (auto &kv : g_wsSessions) {
+            auto &s = kv.second;
+            if (!s->cpp_fn || s->closing.load()) continue;
+            bool idle = s->idle_ms > 0 &&
+                        (now - s->last_send_ms.load(std::memory_order_relaxed))
+                            > s->idle_ms;
+            bool over = s->lifetime_ms > 0 &&
+                        (now - s->connect_ms) > s->lifetime_ms;
+            if (idle || over) expired.push_back(s);
+        }
+    }
+    for (auto &s : expired) {
+        s->closing.store(true);
+        if (!s->loop) continue;
+        auto conn = s->conn;
+        s->loop->queueInLoop([conn]() {
+            if (conn && conn->connected()) conn->shutdown();
+        });
+    }
+}
+
+// Arm the reaper on the server loop if any route asked for reaping.
+// Called from installWsRoutes() under g_wsRoutesMutex.
+static void armWsReaperLocked() {
+    int64_t minThresh = 0;
+    for (const auto &r : g_wsRoutes) {
+        if (!r.cpp_fn) continue;
+        for (int64_t v : {r.idle_ms, r.lifetime_ms}) {
+            if (v > 0 && (minThresh == 0 || v < minThresh)) minThresh = v;
+        }
+    }
+    if (minThresh == 0) return;  // no route wants reaping
+
+    // Scan at half the tightest threshold so a session overshoots its
+    // deadline by at most ~half of it; clamp to a sane [50ms, 1s] band
+    // so tiny thresholds don't spin and huge ones still get checked.
+    double interval = static_cast<double>(minThresh) / 2.0 / 1000.0;
+    if (interval < 0.05) interval = 0.05;
+    if (interval > 1.0)  interval = 1.0;
+
+    g_wsReaperStop.store(false, std::memory_order_release);
+    g_wsReaperTimer = drogon::app().getLoop()->runEvery(
+        interval, [] { reapExpiredSessions(); });
+    g_wsReaperArmed = true;
+}
+
 void installWsRoutes() {
     std::lock_guard<std::mutex> lock(g_wsRoutesMutex);
     if (g_wsRoutes.empty()) return;
@@ -500,6 +671,8 @@ void installWsRoutes() {
     for (const auto &r : g_wsRoutes) {
         drogon::app().registerWebSocketController(r.path, cls);
     }
+
+    armWsReaperLocked();
 }
 
 void clearAllWsSessions() {
@@ -507,6 +680,14 @@ void clearAllWsSessions() {
     // map; the Drogon connections/loops are already gone, so we only
     // drop handles and release the preserved SEXPs — never queueInLoop
     // or conn->getContext on a dead connection.
+
+    // Disarm the reaper. The server loop has already been quit()+joined,
+    // so its timer will never fire again and invalidateTimer() on the
+    // dead loop would be unsafe — flipping the stop flag and resetting
+    // the armed state is enough, and lets a fresh serve re-arm cleanly.
+    g_wsReaperStop.store(true, std::memory_order_release);
+    g_wsReaperArmed = false;
+    g_wsReaperTimer = 0;
     {
         std::lock_guard<std::mutex> lock(g_wsMutex);
         g_wsSessions.clear();
@@ -553,7 +734,22 @@ SEXP drogonR_register_ws(SEXP path_, SEXP on_connect_, SEXP on_message_,
     return Rf_ScalarInteger(id);
 }
 
-SEXP drogonR_register_ws_cpp(SEXP path_, SEXP ptr_) {
+// Read a single non-negative numeric arg (0 == "off"). Rounds to the
+// nearest whole unit; rejects NA / negative / wrong shape.
+static double reqNonNegNum(SEXP x, const char *what) {
+    if (TYPEOF(x) != REALSXP && TYPEOF(x) != INTSXP)
+        Rf_error("%s must be a single number", what);
+    if (LENGTH(x) != 1)
+        Rf_error("%s must be a single number", what);
+    double v = (TYPEOF(x) == INTSXP) ? (double)INTEGER(x)[0] : REAL(x)[0];
+    if (ISNAN(v) || v < 0)
+        Rf_error("%s must be a non-negative number", what);
+    return v;
+}
+
+SEXP drogonR_register_ws_cpp(SEXP path_, SEXP ptr_,
+                             SEXP max_conns_, SEXP idle_timeout_,
+                             SEXP max_lifetime_) {
     if (drogonR::serverRunning()) {
         Rf_error("dr_ws_cpp: cannot register while the server is running. "
                  "Stop it first with dr_stop().");
@@ -567,12 +763,21 @@ SEXP drogonR_register_ws_cpp(SEXP path_, SEXP ptr_) {
     if (fn == nullptr)
         Rf_error("callable resolved to a NULL pointer");
 
+    // Batching guards: max_conns is a count; the timeouts arrive in
+    // seconds and are stored as whole milliseconds. 0 == off (default).
+    double max_conns   = reqNonNegNum(max_conns_,    "max_conns");
+    double idle_secs   = reqNonNegNum(idle_timeout_, "idle_timeout");
+    double life_secs   = reqNonNegNum(max_lifetime_, "max_lifetime");
+
     drogonR::WsRoute r;
-    r.path       = CHAR(STRING_ELT(path_, 0));
-    r.on_connect = R_NilValue;
-    r.on_message = R_NilValue;
-    r.on_close   = R_NilValue;
-    r.cpp_fn     = fn;
+    r.path        = CHAR(STRING_ELT(path_, 0));
+    r.on_connect  = R_NilValue;
+    r.on_message  = R_NilValue;
+    r.on_close    = R_NilValue;
+    r.cpp_fn      = fn;
+    r.max_conns   = (int)(max_conns + 0.5);
+    r.idle_ms     = (int64_t)(idle_secs * 1000.0 + 0.5);
+    r.lifetime_ms = (int64_t)(life_secs * 1000.0 + 0.5);
 
     int id = drogonR::addWsRoute(std::move(r));
     return Rf_ScalarInteger(id);

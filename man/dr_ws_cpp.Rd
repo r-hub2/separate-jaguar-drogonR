@@ -4,7 +4,15 @@
 \alias{dr_ws_cpp}
 \title{Register a C++ (R-bypass) WebSocket endpoint}
 \usage{
-dr_ws_cpp(app, path, package, callable)
+dr_ws_cpp(
+  app,
+  path,
+  package,
+  callable,
+  max_conns = 0,
+  idle_timeout = 0,
+  max_lifetime = 0
+)
 }
 \arguments{
 \item{app}{A `drogon_app` (see [dr_app()]).}
@@ -14,6 +22,15 @@ dr_ws_cpp(app, path, package, callable)
 \item{package}{Name of the package exporting the callable.}
 
 \item{callable}{Name of the `R_RegisterCCallable()` symbol.}
+
+\item{max_conns}{Maximum concurrent connections on this route; `0`
+(default) for unlimited.}
+
+\item{idle_timeout}{Seconds without an outgoing frame before the
+connection is closed; `0` (default) disables idle reaping.}
+
+\item{max_lifetime}{Absolute seconds a connection may live; `0`
+(default) disables the lifetime ceiling.}
 }
 \value{
 The `app`, invisibly modified, for piping.
@@ -34,6 +51,26 @@ first connection.
 
 A C++ route ignores the R hooks of [dr_ws()]; the two cannot be mixed
 on the same path.
+
+# Continuous-batching guards
+
+The optional `max_conns`, `idle_timeout`, and `max_lifetime` bound a
+native route the way `-np N` and the slot timeouts bound
+`llama-server`. They exist so an LLM scheduler layered on this ABI
+doesn't have to re-implement them, less reliably, itself:
+
+* `max_conns` — refuse a new connection once this many are already
+  live on the route. The rejected client gets a WebSocket close with
+  code 1013 ("Try Again Later"), not a bare TCP reset, so it can
+  back off and retry. `0` (default) means unlimited.
+* `idle_timeout` — close a connection after this many seconds with no
+  outgoing frame (i.e. the backend has stopped streaming tokens to
+  it — typically a stalled or crashed decode thread). `0` disables.
+* `max_lifetime` — hard ceiling, in seconds, on a connection's total
+  duration regardless of activity. `0` disables.
+
+All three apply only to C++ routes; they are the transport's safety
+net, not a substitute for the backend's own queue bound.
 }
 \seealso{
 [dr_ws()]

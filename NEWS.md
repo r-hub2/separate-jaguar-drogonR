@@ -15,6 +15,11 @@
       thread, with a thread-safe `send`/`close`/`is_connected` callback
       set usable from a detached backend thread (e.g. an LLM streaming
       tokens from C++ without a per-token round-trip through R).
+    * `dr_ws_cpp()` gains continuous-batching guards for scheduler
+      backends: `max_conns` (refuse an over-capacity connection with WS
+      close 1013), `idle_timeout` (reap a connection with no outgoing
+      frame for that long), and `max_lifetime` (absolute duration
+      ceiling). All default to off.
 
 # drogonR 0.1.7
 

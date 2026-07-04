@@ -28,6 +28,24 @@ test_that("dr_ws validates its arguments", {
                "drogon_app")
 })
 
+test_that("dr_ws_cpp validates its batching guard arguments", {
+  app <- dr_app()
+  # These fire before the package/callable resolution, so a dummy
+  # package name is fine — the numeric checks reject first.
+  expect_error(
+    dr_ws_cpp(app, "/ws", "pkg", "fn", max_conns = -1),
+    "max_conns.*non-negative")
+  expect_error(
+    dr_ws_cpp(app, "/ws", "pkg", "fn", idle_timeout = "x"),
+    "idle_timeout.*non-negative")
+  expect_error(
+    dr_ws_cpp(app, "/ws", "pkg", "fn", max_lifetime = c(1, 2)),
+    "max_lifetime.*non-negative")
+  expect_error(
+    dr_ws_cpp(app, "/ws", "pkg", "fn", idle_timeout = NA_real_),
+    "idle_timeout.*non-negative")
+})
+
 test_that("dr_ws warns and overwrites on a duplicate path", {
   app <- dr_app()
   app <- dr_ws(app, "/ws", function(conn, msg, binary) dr_ws_send(conn, "a"))

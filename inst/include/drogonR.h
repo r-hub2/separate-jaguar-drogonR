@@ -169,6 +169,16 @@ typedef int (*drogonr_stream_handler_t)(
  * the send() callback from there. Blocking the I/O thread stalls
  * every other connection sharing that loop.
  *
+ * O(1) contract (continuous-batching backends): the handler runs
+ * synchronously on the I/O thread, so for a scheduler that batches
+ * many connections into one decode loop it MUST return in O(1):
+ * enqueue the request (prompt + session handle + a send closure) onto
+ * your own queue, wake your own decode thread, and return. Do the
+ * generation on that detached thread and push tokens back via send()
+ * — exactly the same discipline the streaming ABI documents. The
+ * session handle survives past the handler returning (see below), so
+ * the decode thread can keep using it.
+ *
  * Session lifetime & safety: `session` is an opaque lookup handle,
  * NOT a pointer to an object. It carries no ownership: do not free it,
  * do not retain/release it, and do NOT cache anything you derive from
@@ -216,7 +226,12 @@ typedef void (*drogonr_ws_close_fn)(
 /* Non-zero if the connection is still open. A backend-side hint only
  * (e.g. skip starting expensive work if already disconnected) — not
  * required for safety, since send() no-ops on a dead connection.
- * Thread-safe. */
+ * Thread-safe.
+ *
+ * Cheap by design (one mutex lock + a connected() read), so a batched
+ * backend SHOULD poll it between decode steps to drop a disconnected
+ * connection from the batch promptly rather than spend compute on a
+ * peer that has already gone. */
 typedef int (*drogonr_ws_is_connected_fn)(
     drogonr_ws_session_t *session);
 
