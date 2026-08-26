@@ -1,7 +1,7 @@
 Package: drogonR
 Type: Package
 Title: High-Performance HTTP Server for R via 'Drogon'
-Version: 0.1.8
+Version: 0.1.9
 Authors@R: c(
     person("Yuri", "Baramykov",
         email = "lbsbmsu@mail.ru",
@@ -41,7 +41,7 @@ RoxygenNote: 7.3.3
 Config/testthat/edition: 3
 URL: https://github.com/Zabis13/drogonR
 BugReports: https://github.com/Zabis13/drogonR/issues
-Packaged: 2026-07-04 15:28:12 UTC; yuri
+Packaged: 2026-08-26 19:21:45 UTC; yuri
 Author: Yuri Baramykov [aut, cre] (<https://orcid.org/0009-0000-7627-4217>),
   An Tao [ctb, cph] (Author of the bundled Drogon and Trantor C++
     libraries),

@@ -1,6 +1,7 @@
 # drogonR
 
 [![R-hub](https://github.com/Zabis13/drogonR/actions/workflows/rhub.yaml/badge.svg)](https://github.com/Zabis13/drogonR/actions/workflows/rhub.yaml)
+[![R-hub check on the R Consortium cluster](https://github.com/r-hub2/separate-jaguar-drogonR/actions/workflows/rhub-rc.yaml/badge.svg)](https://github.com/r-hub2/separate-jaguar-drogonR/actions/workflows/rhub-rc.yaml)
 
 High-performance HTTP server for R, powered by the
 [Drogon](https://github.com/drogonframework/drogon) C++ framework.
@@ -216,6 +217,25 @@ gets its own bucket) or `"global"` (one bucket shared across the
 match set). Per-IP throttling is intentionally out of scope — do
 that in a reverse proxy. See `vignette("rate-limiting",
 package = "drogonR")`.
+
+### Bandwidth shaping
+
+Where rate limiting caps *requests*, `bandwidth` caps *bytes*. Each
+connection gets its own token bucket, enforced on the I/O thread as
+the response is written — it covers every response body, including
+static files, chunked streams and WebSocket frames.
+
+```r
+# 1 MiB/s per connection, allowing a 2 MiB burst from idle.
+dr_serve(app, port = 8080,
+         bandwidth       = 1024 * 1024,
+         bandwidth_burst = 2 * 1024 * 1024)
+```
+
+The limit is per connection, not a server-wide total; `bandwidth = 0`
+(the default) disables shaping entirely and costs nothing. Under TLS
+it applies to the plaintext, so bytes on the wire exceed it slightly
+by the size of the TLS record framing.
 
 ### WebSocket
 

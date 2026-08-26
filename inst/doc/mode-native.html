@@ -432,8 +432,8 @@ It exposes fields directly and via small accessor helpers.</p>
 <li><code>dr_header(req, &quot;Content-Type&quot;)</code> — case-insensitive
 header lookup (returns <code>NULL</code> if absent).</li>
 <li><code>dr_query(req)</code> — full named character vector; or
-<code>dr_query(req,   &quot;page&quot;)</code> to pull one value
-(<code>NULL</code> if absent).</li>
+<code>dr_query(req, &quot;page&quot;)</code> to pull one value (<code>NULL</code>
+if absent).</li>
 <li><code>dr_body(req, as = &quot;text&quot; | &quot;json&quot; | &quot;raw&quot;)</code> —
 <code>&quot;json&quot;</code> parses with <code>jsonlite::fromJSON()</code>;
 <code>&quot;raw&quot;</code> returns a raw vector.</li>
