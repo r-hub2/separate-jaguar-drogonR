@@ -13,7 +13,8 @@
 #include <mutex>
 #include <list>
 #include <unordered_map>
-#include <array>
+#include <algorithm>
+#include <cstdio>
 #include <limits>
 #include "callbacks.h"
 
@@ -72,24 +73,36 @@ inline bool loadWindowsSystemCert(X509_STORE *store)
 
 inline bool verifyCommonName(X509 *cert, const std::string &hostname)
 {
-    X509_NAME *subjectName = X509_get_subject_name(cert);
+    auto *subjectName = X509_get_subject_name(cert);
 
-    if (subjectName != nullptr)
-    {
-        std::array<char, BUFSIZ> name;
-        auto length = X509_NAME_get_text_by_NID(subjectName,
-                                                NID_commonName,
-                                                name.data(),
-                                                (int)name.size());
-        if (length == -1)
-            return false;
+    if (subjectName == nullptr)
+        return false;
 
-        return utils::verifySslName(std::string(name.begin(),
-                                                name.begin() + length),
-                                    hostname);
-    }
-
-    return false;
+    // drogonR patch: preserve the first CN's raw bytes and original buffer limit.
+    const int index = X509_NAME_get_index_by_NID(subjectName, NID_commonName, -1);
+    auto *entry = X509_NAME_get_entry(subjectName, index);
+    if (entry == nullptr)
+        return false;
+    auto *value = X509_NAME_ENTRY_get_data(entry);
+    if (value == nullptr)
+        return false;
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+    const auto *data = ASN1_STRING_get0_data(value);
+#else
+    const auto *data = ASN1_STRING_data(value);
+#endif
+    if (data == nullptr)
+        return false;
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L && !defined(LIBRESSL_VERSION_NUMBER)
+    const auto length = ASN1_STRING_get_length(value);
+#else
+    const int length = ASN1_STRING_length(value);
+    if (length < 0)
+        return false;
+#endif
+    const auto count = (std::min)(static_cast<size_t>(length), size_t(BUFSIZ - 1));
+    return utils::verifySslName(
+        std::string(reinterpret_cast<const char *>(data), count), hostname);
 }
 
 inline bool verifyAltName(X509 *cert, const std::string &hostname)
@@ -116,7 +129,11 @@ inline bool verifyAltName(X509 *cert, const std::string &hostname)
 #else
             auto name = (const char *)ASN1_STRING_data(val->d.ia5);
 #endif
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L && !defined(LIBRESSL_VERSION_NUMBER)
+            auto name_len = (size_t)ASN1_STRING_get_length(val->d.ia5);
+#else
             auto name_len = (size_t)ASN1_STRING_length(val->d.ia5);
+#endif
             good = utils::verifySslName(std::string(name, name + name_len),
                                         hostname);
         }

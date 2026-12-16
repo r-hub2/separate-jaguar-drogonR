@@ -58,8 +58,11 @@ with_ws_server <- function(setup, body) {
     }
     stop_server(proc)
   }, add = TRUE)
-  wait_ready(port, "/__ping__")
-  tryCatch(body(port), error = function(e) { failed$any <- TRUE; stop(e) })
+  withCallingHandlers({
+    wait_ready(port, "/__ping__")
+    body(port)
+  }, error = function(e) { failed$any <- TRUE },
+     expectation_failure = function(e) { failed$any <- TRUE })
 }
 
 ws_reqs <- function() {
@@ -205,10 +208,8 @@ test_that("binary frames set binary=TRUE and can be sent back as binary", {
 test_that("client-initiated disconnect fires on_close server-side", {
   ws_reqs()
 
-  # on_close pushes nothing back (the socket is gone), so we prove it ran
-  # by its side effect: it appends to a file the test can read. The child
-  # writes to a path we pass in via an env var baked into the setup.
   close_marker <- tempfile("ws-close-")
+  on.exit(unlink(c(close_marker, paste0(close_marker, ".tmp"))), add = TRUE)
   setup <- local({
     marker <- close_marker
     function(app) {
@@ -216,8 +217,12 @@ test_that("client-initiated disconnect fires on_close server-side", {
         dr_get("/__ping__", function(req) "pong") |>
         dr_ws("/ws",
               on_message = function(conn, msg, binary) dr_ws_send(conn, msg),
-              on_close   = function(conn) cat("closed\n", file = marker,
-                                              append = TRUE))
+              on_close   = function(conn, code, clean) {
+                # Publish the complete record in one rename for the parent.
+                tmp <- paste0(marker, ".tmp")
+                saveRDS(list(time = Sys.time(), code = code, clean = clean), tmp)
+                stopifnot(file.rename(tmp, marker))
+              })
     }
   })
 
@@ -225,12 +230,28 @@ test_that("client-initiated disconnect fires on_close server-side", {
     h <- ws_open(port, "/ws")
     h$ws$send("hi")
     expect_true(ws_wait_messages(h, 1L))
-    h$ws$close()                       # client tears the socket down
-    # give the server a moment to run on_close, then check the marker.
-    ok <- ws_pump_until(function() file.exists(close_marker) &&
-                          length(readLines(close_marker)) >= 1L,
-                        timeout = 5)
-    expect_true(ok)
+    started <- Sys.time()
+    h$ws$close()
+    has_marker <- function() file.exists(close_marker)
+    ok <- ws_pump_until(has_marker, timeout = 5)
+    detail <- NULL
+    if (!ok) {
+      # The extra wait only diagnoses a failure of the original 5 s check.
+      remaining <- 10 - as.numeric(difftime(Sys.time(), started, units = "secs"))
+      if (ws_pump_until(has_marker, timeout = max(0, remaining))) {
+        marker <- readRDS(close_marker)
+        elapsed <- as.numeric(difftime(marker$time, started, units = "secs"))
+        detail <- sprintf("on_close ran after %.3f s (code=%s, clean=%s)",
+                          elapsed, marker$code, marker$clean)
+      } else {
+        detail <- "Маркер on_close не появился за 10 секунд"
+      }
+      detail <- sprintf("%s; client closed=%s, code=%s",
+                        detail, h$closed, h$close_code)
+    }
+    expect_true(ok, info = detail)
+    expect_true(ws_pump_until(function() h$closed))
+    expect_identical(h$close_code, 1000L)
   })
 })
 
@@ -301,5 +322,81 @@ test_that("concurrent connections keep independent per-connection state", {
     b$ws$send("x"); expect_true(ws_wait_messages(b, 1L))
     expect_equal(a$messages, c("1", "2"))
     expect_equal(b$messages, c("1"))
+  })
+})
+
+test_that("WebSocket controls, fragments and close handshake stay separate", {
+  ws_reqs()
+  events <- tempfile("ws-wire-")
+  on.exit(unlink(events), add = TRUE)
+  setup <- local({
+    path <- events
+    function(app) {
+      app |>
+        dr_get("/__ping__", function(req) "pong") |>
+        dr_ws("/ws",
+          on_message = function(conn, msg, binary) {
+            cat("data\n", file = path, append = TRUE)
+            if (identical(msg, "stop")) dr_ws_close(conn)
+            else dr_ws_send(conn, msg, binary)
+          },
+          on_close = function(conn, code, clean) {
+            cat(sprintf("closed %s %s\n", code, clean), file = path, append = TRUE)
+          })
+    }
+  })
+  with_ws_server(setup, function(port) {
+    history <- function() if (file.exists(events)) readLines(events, warn = FALSE) else character()
+    expected <- character()
+    normal <- ws_status_bytes(1000L)
+    check <- function(body, code = 1000L, clean = TRUE, messages = 0L) {
+      ws_wire_client(port, body)
+      expected <<- c(expected, rep("data", messages), paste("closed", code, clean))
+      expect_true(ws_pump_until(function() length(history()) >= length(expected), 3))
+      expect_identical(history(), expected)
+    }
+
+    for (op in c(1L, 2L)) {
+      check(function(con) {
+        writeBin(c(ws_packet(op, "ab", FALSE), ws_packet(9, "ping"),
+                   ws_packet(10, "pong"), ws_packet(0, "cd")), con)
+        ws_read_packet(con, 10, "ping")
+        ws_read_packet(con, op, "abcd")
+        writeBin(ws_packet(8, normal), con)
+        ws_read_packet(con, 8, normal)
+      }, messages = 1L)
+    }
+    check(function(con) {
+      writeBin(ws_packet(8), con)
+      ws_read_packet(con, 8, raw())
+    }, code = NA_integer_)
+    check(function(con) {
+      writeBin(ws_packet(8, ws_status_bytes(4001L)), con)
+      ws_read_packet(con, 8, ws_status_bytes(4001L))
+    }, code = 4001L)
+
+    bad <- list(ws_packet(8, as.raw(3)), ws_packet(9, "x", FALSE),
+                ws_packet(10, raw(126)), ws_packet(8, normal, FALSE))
+    for (code in c(999L, 1004L, 1005L, 1006L, 1015L, 5000L))
+      bad <- c(bad, list(ws_packet(8, ws_status_bytes(code))))
+    for (packet in bad) {
+      check(function(con) {
+        writeBin(packet, con)
+        ws_read_packet(con, 8, ws_status_bytes(1002L))
+      }, code = 1002L, clean = FALSE)
+    }
+
+    for (simultaneous in c(FALSE, TRUE)) {
+      check(function(con) {
+        writeBin(ws_packet(1, "stop"), con)
+        if (simultaneous) writeBin(ws_packet(8, normal), con)
+        ws_read_packet(con, 8, normal)
+        if (!simultaneous) writeBin(ws_packet(8, normal), con)
+        expect_length(readBin(con, "raw", 1L), 0L)
+      }, messages = 1L)
+    }
+    # Transport EOF without a Close is abnormal.
+    check(function(con) invisible(NULL), code = NA_integer_, clean = FALSE)
+    expect_identical(history(), expected)
   })
 })
